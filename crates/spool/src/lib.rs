@@ -44,6 +44,26 @@ pub struct SpoolBackpressureTimeout {
     pub deadline: Duration,
 }
 
+/// If `err` is one of the typed errors above, which describe the state of
+/// the spool rather than the item that was being written, returns an
+/// equivalent error. A write that failed this way would fail in the same
+/// way for any other item written at the same time.
+pub fn clone_spool_state_error(err: &anyhow::Error) -> Option<anyhow::Error> {
+    let root = err.root_cause();
+    if root.is::<SpoolUnhealthyError>() {
+        Some(SpoolUnhealthyError.into())
+    } else if root.is::<SpoolCallerDeadlineExceeded>() {
+        Some(SpoolCallerDeadlineExceeded.into())
+    } else {
+        root.downcast_ref::<SpoolBackpressureTimeout>().map(|t| {
+            SpoolBackpressureTimeout {
+                deadline: t.deadline,
+            }
+            .into()
+        })
+    }
+}
+
 #[derive(Debug)]
 pub enum SpoolEntry {
     Item { id: SpoolId, data: Vec<u8> },
@@ -66,6 +86,28 @@ pub trait Spool: Send + Sync {
         force_sync: bool,
         deadline: Option<Instant>,
     ) -> anyhow::Result<()>;
+
+    /// Write/Replace the data associated with each of the provided Ids,
+    /// returning one result per item, in the same order as `items`.
+    ///
+    /// Each result has the same meaning as the result of calling `store`
+    /// for that item. Implementations that write several items in a
+    /// single operation must ensure that an error caused by one item
+    /// does not cause the other items to fail.
+    ///
+    /// The default implementation stores each item in turn.
+    async fn store_batch(
+        &self,
+        items: Vec<(SpoolId, Arc<Box<[u8]>>)>,
+        force_sync: bool,
+        deadline: Option<Instant>,
+    ) -> Vec<anyhow::Result<()>> {
+        let mut results = Vec::with_capacity(items.len());
+        for (id, data) in items {
+            results.push(self.store(id, data, force_sync, deadline).await);
+        }
+        results
+    }
 
     /// Scan the contents of the spool, and emit a SpoolEntry for each item
     /// to the provided channel sender.

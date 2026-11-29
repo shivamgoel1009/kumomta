@@ -4867,6 +4867,7 @@ name = "message"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "bitflags 2.13.2",
  "bstr",
  "charset-normalizer-rs",
@@ -4876,6 +4877,7 @@ dependencies = [
  "data-loader",
  "dns-resolver",
  "duration-serde",
+ "flume",
  "futures",
  "intrusive-collections",
  "k9",

@@ -69,7 +69,10 @@
    are only started when an `httpinject` thread is idle and a permit is
    immediately available from a bounded process-wide pool; otherwise the
    request is processed serially, as before. Responses still report each
-   recipient's outcome in input order.
+   recipient's outcome in input order. The same function can also enable
+   saving the generated messages to spool in batches, which the `RocksDB`
+   spool writes as a single atomic write per batch; each message is still
+   saved before it is logged, queued and acknowledged.
 
  * [kumo.make_egress_pool](../reference/kumo/make_egress_pool/index.md) accepts
    a new

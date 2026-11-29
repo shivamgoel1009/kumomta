@@ -3,14 +3,16 @@ local kumo = require 'kumo'
 local TEST_DIR = os.getenv 'KUMOD_TEST_DIR'
 local SINK_PORT = tonumber(os.getenv 'KUMOD_SMTP_SINK_PORT')
 local PARALLEL = tonumber(os.getenv 'KUMOD_HTTPINJECT_PARALLEL')
+local BATCH = tonumber(os.getenv 'KUMOD_HTTPINJECT_BATCH')
 
 kumo.on('pre_init', function()
   -- Ensure that there are idle threads available for additional workers,
   -- regardless of the number of CPUs on the machine running the test.
   kumo.set_httpinject_threads(4)
-  if PARALLEL then
+  if PARALLEL or BATCH then
     kumo.configure_httpinject_pipeline {
-      max_parallel_per_request = PARALLEL,
+      max_parallel_per_request = PARALLEL or 1,
+      batch_save_max_messages = BATCH or 1,
     }
   end
 end)
