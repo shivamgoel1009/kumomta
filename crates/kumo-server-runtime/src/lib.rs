@@ -1,6 +1,6 @@
 use anyhow::Context;
 use kumo_prometheus::declare_metric;
-use kumo_prometheus::prometheus::IntGaugeVec;
+use kumo_prometheus::prometheus::{IntGauge, IntGaugeVec};
 use parking_lot::Mutex;
 #[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
@@ -195,6 +195,7 @@ struct RuntimeInner {
     tokio_runtime: tokio::runtime::Runtime,
     n_threads: usize,
     name_prefix: String,
+    num_parked: IntGauge,
 }
 
 #[cfg(target_os = "linux")]
@@ -364,6 +365,7 @@ impl Runtime {
                 tokio_runtime,
                 n_threads,
                 name_prefix: name_prefix.to_string(),
+                num_parked,
             }),
         };
 
@@ -385,6 +387,13 @@ impl Runtime {
 
     pub fn get_num_threads(&self) -> usize {
         self.inner.n_threads
+    }
+
+    /// Returns the number of worker threads in this pool that are currently
+    /// parked (idle). This is a cheap, instantaneous sample that may change
+    /// immediately after it is read.
+    pub fn num_parked_threads(&self) -> usize {
+        self.inner.num_parked.get().max(0) as usize
     }
 
     /// Spawn a future into this runtime

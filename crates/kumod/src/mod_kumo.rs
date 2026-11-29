@@ -103,6 +103,15 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
     )?;
 
     kumo_mod.set(
+        "configure_httpinject_pipeline",
+        lua.create_function(move |lua, params: Value| {
+            let params: crate::http_server::inject_pipeline::HttpInjectPipelineParams =
+                from_lua_value(lua, params)?;
+            crate::http_server::inject_pipeline::configure(params).map_err(any_err)
+        })?,
+    )?;
+
+    kumo_mod.set(
         "set_smtpsrv_threads",
         lua.create_function(move |_, limit: usize| {
             crate::smtp_server::set_smtpsrv_threads(limit);

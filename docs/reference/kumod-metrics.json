@@ -441,6 +441,35 @@
     "pruning": "NonPruning"
   },
   {
+    "name": "httpinject_extra_workers_denied_total",
+    "help": "Total number of times that an HTTP injection request wanted to start an\nadditional worker, but did not, and continued serially instead.",
+    "doc": "The `reason` label is one of:\n\n  * `no_idle_thread` - none of the `httpinject` threads were idle.\n  * `pool_exhausted` - the process-wide `max_extra_workers` limit set by\n    [kumo.configure_httpinject_pipeline](../../kumo/configure_httpinject_pipeline.md)\n    was reached.\n\n{{since('dev')}}",
+    "metric_type": "Counter",
+    "label_names": [
+      "reason"
+    ],
+    "buckets": [],
+    "pruning": "NonPruning"
+  },
+  {
+    "name": "httpinject_extra_workers_in_flight",
+    "help": "The number of additional HTTP injection workers currently processing\nrecipients in parallel with the task serving their request. See\n[kumo.configure_httpinject_pipeline](../../kumo/configure_httpinject_pipeline.md).",
+    "doc": "{{since('dev')}}",
+    "metric_type": "Gauge",
+    "label_names": [],
+    "buckets": [],
+    "pruning": "NonPruning"
+  },
+  {
+    "name": "httpinject_extra_workers_started_total",
+    "help": "Total number of additional HTTP injection workers started to process\nrecipients in parallel with the task serving their request. See\n[kumo.configure_httpinject_pipeline](../../kumo/configure_httpinject_pipeline.md).",
+    "doc": "{{since('dev')}}",
+    "metric_type": "Counter",
+    "label_names": [],
+    "buckets": [],
+    "pruning": "NonPruning"
+  },
+  {
     "name": "httpinject_requests_in_flight",
     "help": "The number of HTTP injection requests currently being served.",
     "doc": "{{since('dev')}}",
