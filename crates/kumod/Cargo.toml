@@ -14,6 +14,7 @@ bounce-classify = {path="../bounce-classify"}
 bstr.workspace = true
 camino = {workspace=true}
 chrono = {workspace=true, default-features=false, features=["serde"]}
+ciborium.workspace = true
 cidr-map = {path="../cidr-map"}
 clap = {workspace=true, features=["derive"]}
 crossbeam-skiplist = {workspace=true}

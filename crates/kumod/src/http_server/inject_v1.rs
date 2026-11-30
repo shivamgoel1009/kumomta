@@ -7,7 +7,10 @@ use crate::spool::SpoolManager;
 use anyhow::Context;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use axum::extract::{Json, State};
+use axum::body::Bytes;
+use axum::extract::{FromRequest, Json, Request, State};
+use axum::http::header::CONTENT_TYPE;
+use axum::response::{IntoResponse, Response as AxumResponse};
 use axum_client_ip::ClientIp;
 use config::{any_err, get_or_create_sub_module, load_config, LuaConfig, SerdeWrappedValue};
 use kumo_api_types::InjectV1Response;
@@ -415,6 +418,33 @@ pub struct InjectV1Request {
     #[serde(default)]
     #[schema(default = "Jinja")]
     pub template_dialect: TemplateDialectWithSchema,
+}
+
+impl<S: Send + Sync> FromRequest<S> for InjectV1Request {
+    type Rejection = AxumResponse;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let is_cbor = req
+            .headers()
+            .get(CONTENT_TYPE)
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"application/cbor"));
+        if !is_cbor {
+            return Json::<Self>::from_request(req, state)
+                .await
+                .map(|Json(request)| request)
+                .map_err(IntoResponse::into_response);
+        }
+
+        // The Bytes extractor honors the listener's limit on the decoded body.
+        let body = Bytes::from_request(req, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let mut bytes = body.as_ref();
+        match ciborium::de::from_reader_with_recursion_limit(&mut bytes, 128) {
+            Ok(request) if bytes.is_empty() => Ok(request),
+            _ => Err((StatusCode::BAD_REQUEST, "Invalid CBOR injection request").into_response()),
+        }
+    }
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, ToSchema)]
@@ -1296,8 +1326,13 @@ pub fn activity_for_peer(
 /// Both message assembly and templating are supported, and multiple recipients
 /// and template substitutions can be passed in a single request.
 ///
-/// The body of the post request must be a JSON object; here's a very basic
-/// example:
+/// Send a JSON object with `Content-Type: application/json`, or encode the
+/// same object as one CBOR map with `Content-Type: application/cbor`
+/// {{since('dev', inline=True)}}. Use CBOR text strings for message bodies,
+/// not byte strings. Both formats return JSON and share the HTTP listener's
+/// request body limit after decompression.
+///
+/// Here's a basic JSON example:
 ///
 /// ```json
 /// {
@@ -1375,9 +1410,13 @@ pub fn activity_for_peer(
     post,
     tag="inject",
     path="/api/inject/v1",
-    request_body=InjectV1Request,
+    request_body(content(
+        (InjectV1Request = "application/json"),
+        (InjectV1Request = "application/cbor")
+    )),
     responses(
         (status = 200, description = "Message(s) injected successfully", body=InjectV1Response),
+        (status = 400, description = "The CBOR body is malformed, does not match the request schema, or contains trailing data"),
         (status = 422, description = "One or more fields in the content section have syntax errors"),
     ),
 )]
@@ -1385,8 +1424,7 @@ pub async fn inject_v1(
     auth: AuthInfo,
     ClientIp(peer_address): ClientIp,
     State(app_state): State<AppState>,
-    // Note: Json<> must be last in the param list
-    Json(request): Json<InjectV1Request>,
+    request: InjectV1Request,
 ) -> Result<Json<InjectV1Response>, AppError> {
     let activity = activity_for_peer("inject_v1", peer_address)?;
 
