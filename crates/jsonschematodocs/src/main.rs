@@ -262,18 +262,40 @@ fn generate_path_op(
 
         writeln!(&mut output, "\nThe request body is {required}.")?;
 
-        for (ct, content) in &body.content {
-            if let Some(ros) = &content.schema {
-                if let Some(s) = resolve_schema(api, ros) {
+        let mut formats = body.content.values();
+        let shared_schema = body.content.len() > 1
+            && formats
+                .next()
+                .is_some_and(|first| formats.all(|other| other.schema == first.schema));
+
+        for (index, (ct, content)) in body.content.iter().enumerate() {
+            if let Some(s) = content
+                .schema
+                .as_ref()
+                .filter(|_| !shared_schema || index == 0)
+                .and_then(|ros| resolve_schema(api, ros))
+            {
+                if shared_schema {
+                    let types = body
+                        .content
+                        .keys()
+                        .map(|ct| format!("`{ct}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    writeln!(
+                        &mut output,
+                        "\nThe `Content-Type` header must be set to one of: {types}.\n"
+                    )?;
+                } else {
                     writeln!(
                         &mut output,
                         "\nThe `Content-Type` header must be set to `{ct}`.\n"
                     )?;
-
-                    let mut examples = vec![];
-                    emit_schema(&mut output, api, s, schema_dir, &mut examples)?;
-                    emit_examples(&mut output, &mut examples)?;
                 }
+
+                let mut examples = vec![];
+                emit_schema(&mut output, api, s, schema_dir, &mut examples)?;
+                emit_examples(&mut output, &mut examples)?;
             }
 
             if let Some(ex) = &content.example {

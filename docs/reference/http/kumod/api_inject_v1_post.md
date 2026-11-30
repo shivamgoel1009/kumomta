@@ -18,8 +18,13 @@ Inject a message using a given message body, with template expansion,
 to a list of recipients.
 Both message assembly and templating are supported, and multiple recipients
 and template substitutions can be passed in a single request.
-The body of the post request must be a JSON object; here's a very basic
-example:
+Send a JSON object with `Content-Type: application/json`, or encode the
+same object as one CBOR map with `Content-Type: application/cbor`
+{{since('dev', inline=True)}}. Use CBOR text strings for message bodies,
+not byte strings. Both formats return JSON and share the HTTP listener's
+request body limit after decompression.
+
+Here's a basic JSON example:
 
 ```json
 {
@@ -98,7 +103,7 @@ Hello John Smith!
 
 The request body is required.
 
-The `Content-Type` header must be set to `application/json`.
+The `Content-Type` header must be set to one of: `application/cbor`, `application/json`.
 
 
 This is an object value, with the following properties:
@@ -365,6 +370,9 @@ This is an object value, with the following properties:
   "success_count": 42
 }
 ```
+### Status 400
+The CBOR body is malformed, does not match the request schema, or contains trailing data
+
 ### Status 422
 One or more fields in the content section have syntax errors
 

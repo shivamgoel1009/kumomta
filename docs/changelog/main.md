@@ -76,6 +76,10 @@
    chosen for a message's first attempt and reuses that source for later
    attempts, as long as the source remains part of the pool. #670
 
+ * [HTTP injection](../reference/http/kumod/api_inject_v1_post.md) now accepts
+   CBOR request bodies with `Content-Type: application/cbor`. The request
+   schema and JSON response are unchanged.
+
  * Implicit TLS (SMTPS) is now supported on both the inbound and outbound SMTP
    paths.
    [kumo.start_esmtp_listener](../reference/kumo/start_esmtp_listener/index.md)
