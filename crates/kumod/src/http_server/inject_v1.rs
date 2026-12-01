@@ -1,5 +1,5 @@
 use crate::delivery_metrics::MetricsWrappedConnection;
-use crate::http_server::inject_pipeline::{self, PipelineJob, Results};
+use crate::http_server::inject_pipeline::{self, BatchSave, PipelineJob, Results};
 use crate::logging::disposition::{log_disposition, LogDisposition, RecordType};
 use crate::queue::{DeliveryProto, QueueConfig, QueueManager};
 use crate::ready_queue::{AttemptConnectionDisposition, Dispatcher, QueueDispatcher};
@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use throttle::ThrottleSpec;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use utoipa::ToSchema;
 
 config::declare_event! {
@@ -952,7 +952,11 @@ async fn make_message(
     Ok(message)
 }
 
-async fn process_recipient(
+/// Generates the message for a recipient and passes it to the
+/// `http_message_generated` event. Returns the message and the name of its
+/// queue, or `None` when it was assigned to the `null` queue and needs no
+/// further processing.
+async fn prepare_recipient(
     config: &mut LuaConfig,
     sender: &EnvelopeAddress,
     peer_address: IpAddr,
@@ -962,7 +966,7 @@ async fn process_recipient(
     auth: &AuthInfo,
     via_address: &Option<IpAddr>,
     hostname: &Option<String>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<(Message, String)>> {
     MSGS_RECVD.inc();
 
     let message = make_message(
@@ -985,46 +989,50 @@ async fn process_recipient(
         )
         .await?;
 
-    // spool and insert to queue
     let queue_name = message.get_queue_name().await?;
-
-    if queue_name != "null" {
-        request.trace_headers.apply_supplemental(&message).await?;
-
-        if !request.deferred_spool {
-            message.save(None).await?;
-        }
-        log_disposition(LogDisposition {
-            kind: RecordType::Reception,
-            msg: message.clone(),
-            site: "",
-            peer_address: Some(&ResolvedAddress {
-                name: "".to_string(),
-                addr: peer_address.into(),
-                is_secure: false,
-            }),
-            response: Response {
-                code: 250,
-                enhanced_code: None,
-                command: None,
-                content: "".to_string(),
-            },
-            egress_source: None,
-            egress_pool: None,
-            relay_disposition: None,
-            delivery_protocol: None,
-            tls_info: None,
-            source_address: None,
-            provider: None,
-            session_id: None,
-            recipient_list: None,
-        })
-        .await;
-        QueueManager::insert_or_unwind(&queue_name, message.clone(), request.deferred_spool, None)
-            .await?;
+    if queue_name == "null" {
+        return Ok(None);
     }
 
-    Ok(())
+    request.trace_headers.apply_supplemental(&message).await?;
+    Ok(Some((message, queue_name)))
+}
+
+/// Logs the reception of a message, which must already have been spooled
+/// unless `deferred_spool` is set, and inserts it into its queue.
+async fn finalize_recipient(
+    message: Message,
+    queue_name: &str,
+    peer_address: IpAddr,
+    deferred_spool: bool,
+) -> anyhow::Result<()> {
+    log_disposition(LogDisposition {
+        kind: RecordType::Reception,
+        msg: message.clone(),
+        site: "",
+        peer_address: Some(&ResolvedAddress {
+            name: "".to_string(),
+            addr: peer_address.into(),
+            is_secure: false,
+        }),
+        response: Response {
+            code: 250,
+            enhanced_code: None,
+            command: None,
+            content: "".to_string(),
+        },
+        egress_source: None,
+        egress_pool: None,
+        relay_disposition: None,
+        delivery_protocol: None,
+        tls_info: None,
+        source_address: None,
+        provider: None,
+        session_id: None,
+        recipient_list: None,
+    })
+    .await;
+    QueueManager::insert_or_unwind(queue_name, message, deferred_spool, None).await
 }
 
 async fn queue_deferred(
@@ -1140,6 +1148,12 @@ async fn inject_v1_impl(
     let mut failed_recipients = vec![];
 
     let count = request.recipients.len();
+    let pipeline = inject_pipeline::current();
+    let batch = if request.deferred_spool {
+        None
+    } else {
+        pipeline.batch_save()
+    };
     let ctx = Arc::new(RequestContext {
         request,
         compiled,
@@ -1148,8 +1162,9 @@ async fn inject_v1_impl(
         auth,
         via_address,
         hostname,
+        batch,
     });
-    let admission = inject_pipeline::current().admission(|| &*HTTPINJECT);
+    let admission = pipeline.admission(|| &*HTTPINJECT);
     let results = inject_pipeline::run(Arc::clone(&ctx), count, admission).await?;
 
     for (recip, result) in ctx.request.recipients.iter().zip(results) {
@@ -1183,21 +1198,36 @@ struct RequestContext {
     auth: AuthInfo,
     via_address: Option<IpAddr>,
     hostname: Option<String>,
+    /// When set, messages are saved to spool in batches
+    batch: Option<BatchSave>,
 }
 
-#[async_trait]
-impl PipelineJob for RequestContext {
+/// The state of a worker processing the recipients of a request.
+struct InjectWorker {
     /// Each worker has its own Lua context, as a context can be used by
     /// only one task at a time.
-    type Worker = LuaConfig;
-    type Output = anyhow::Result<()>;
+    config: LuaConfig,
+    /// Messages waiting to be saved together, in the order in which they
+    /// were generated
+    pending: Vec<PendingSave>,
+    pending_bytes: usize,
+}
 
-    async fn new_worker(&self) -> anyhow::Result<LuaConfig> {
-        load_config().await
-    }
+struct PendingSave {
+    index: usize,
+    message: Message,
+    queue_name: String,
+    /// Accounts for the message in the process-wide pending budget
+    _reservation: OwnedSemaphorePermit,
+}
 
-    async fn process(&self, config: &mut LuaConfig, index: usize, results: &Results<Self::Output>) {
-        let result = process_recipient(
+impl RequestContext {
+    async fn prepare(
+        &self,
+        config: &mut LuaConfig,
+        index: usize,
+    ) -> anyhow::Result<Option<(Message, String)>> {
+        prepare_recipient(
             config,
             &self.sender,
             self.peer_address,
@@ -1208,12 +1238,137 @@ impl PipelineJob for RequestContext {
             &self.via_address,
             &self.hostname,
         )
-        .await;
-        results.set(index, result);
+        .await
     }
 
-    async fn finish(&self, config: LuaConfig, _results: &Results<Self::Output>) {
-        config.put();
+    async fn finalize(&self, message: Message, queue_name: &str) -> anyhow::Result<()> {
+        finalize_recipient(
+            message,
+            queue_name,
+            self.peer_address,
+            self.request.deferred_spool,
+        )
+        .await
+    }
+
+    /// Processes a recipient from start to finish, saving its message
+    /// individually.
+    async fn process_recipient(&self, config: &mut LuaConfig, index: usize) -> anyhow::Result<()> {
+        let Some((message, queue_name)) = self.prepare(config, index).await? else {
+            return Ok(());
+        };
+        if !self.request.deferred_spool {
+            message.save(None).await?;
+        }
+        self.finalize(message, &queue_name).await
+    }
+
+    /// Saves the pending messages of `worker` together, then logs and
+    /// queues each of them in turn.
+    async fn flush(&self, worker: &mut InjectWorker, results: &Results<anyhow::Result<()>>) {
+        if worker.pending.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut worker.pending);
+        worker.pending_bytes = 0;
+
+        let messages: Vec<Message> = pending.iter().map(|p| p.message.clone()).collect();
+        let saved = Message::save_batch(&messages, None).await;
+
+        for (pending, saved) in pending.into_iter().zip(saved) {
+            let result = match saved {
+                Ok(()) => self.finalize(pending.message, &pending.queue_name).await,
+                Err(err) => Err(err),
+            };
+            results.set(pending.index, result);
+        }
+    }
+
+    async fn process_batched(
+        &self,
+        batch: &BatchSave,
+        worker: &mut InjectWorker,
+        index: usize,
+        results: &Results<anyhow::Result<()>>,
+    ) {
+        let (message, queue_name) = match self.prepare(&mut worker.config, index).await {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => {
+                results.set(index, Ok(()));
+                return;
+            }
+            Err(err) => {
+                results.set(index, Err(err));
+                return;
+            }
+        };
+
+        let size = message.get_data_maybe_not_loaded().len();
+        if !worker.pending.is_empty() && worker.pending_bytes + size > batch.max_bytes {
+            self.flush(worker, results).await;
+        }
+
+        let mut reservation = batch.try_reserve(size);
+        if reservation.is_none() && !worker.pending.is_empty() {
+            // Release our own reservations before trying again
+            self.flush(worker, results).await;
+            reservation = batch.try_reserve(size);
+        }
+        let Some(reservation) = reservation else {
+            // There is no room to hold this message, so save it now
+            batch.note_budget_exhausted();
+            let result = match message.save(None).await {
+                Ok(()) => self.finalize(message, &queue_name).await,
+                Err(err) => Err(err),
+            };
+            results.set(index, result);
+            return;
+        };
+
+        worker.pending_bytes += size;
+        worker.pending.push(PendingSave {
+            index,
+            message,
+            queue_name,
+            _reservation: reservation,
+        });
+        if worker.pending.len() >= batch.max_messages || worker.pending_bytes >= batch.max_bytes {
+            self.flush(worker, results).await;
+        }
+    }
+}
+
+#[async_trait]
+impl PipelineJob for RequestContext {
+    type Worker = InjectWorker;
+    type Output = anyhow::Result<()>;
+
+    async fn new_worker(&self) -> anyhow::Result<InjectWorker> {
+        Ok(InjectWorker {
+            config: load_config().await?,
+            pending: vec![],
+            pending_bytes: 0,
+        })
+    }
+
+    async fn process(
+        &self,
+        worker: &mut InjectWorker,
+        index: usize,
+        results: &Results<Self::Output>,
+    ) {
+        match &self.batch {
+            Some(batch) => self.process_batched(batch, worker, index, results).await,
+            None => {
+                let result = self.process_recipient(&mut worker.config, index).await;
+                results.set(index, result);
+            }
+        }
+    }
+
+    async fn finish(&self, mut worker: InjectWorker, results: &Results<Self::Output>) {
+        self.flush(&mut worker, results).await;
+        worker.config.put();
     }
 }
 

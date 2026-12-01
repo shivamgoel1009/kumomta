@@ -60,6 +60,17 @@ fn record_denied(reason: &str) {
     }
 }
 
+declare_metric! {
+/// Total number of HTTP injection messages that were saved to spool
+/// individually, rather than in a batch, because the process-wide
+/// `batch_save_max_pending_bytes` budget set by
+/// [kumo.configure_httpinject_pipeline](../../kumo/configure_httpinject_pipeline.md)
+/// was exhausted.
+///
+/// {{since('dev')}}
+static BUDGET_EXHAUSTED: IntCounter("httpinject_batch_save_budget_exhausted_total");
+}
+
 /// Parameters accepted by `kumo.configure_httpinject_pipeline`.
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -74,6 +85,21 @@ pub struct HttpInjectPipelineParams {
     /// Defaults to the number of `httpinject` threads.
     #[serde(default)]
     pub max_extra_workers: Option<usize>,
+
+    /// The maximum number of messages that a worker saves to spool
+    /// together. `1` saves each message individually.
+    #[serde(default = "HttpInjectPipelineParams::default_batch_save_max_messages")]
+    pub batch_save_max_messages: usize,
+
+    /// The maximum total size, in bytes, of the message data that a
+    /// worker saves to spool together.
+    #[serde(default = "HttpInjectPipelineParams::default_batch_save_max_bytes")]
+    pub batch_save_max_bytes: usize,
+
+    /// The maximum total size, in bytes, of the message data held by all
+    /// workers while waiting to be saved together.
+    #[serde(default = "HttpInjectPipelineParams::default_batch_save_max_pending_bytes")]
+    pub batch_save_max_pending_bytes: usize,
 }
 
 impl Default for HttpInjectPipelineParams {
@@ -81,6 +107,9 @@ impl Default for HttpInjectPipelineParams {
         Self {
             max_parallel_per_request: Self::default_max_parallel_per_request(),
             max_extra_workers: None,
+            batch_save_max_messages: Self::default_batch_save_max_messages(),
+            batch_save_max_bytes: Self::default_batch_save_max_bytes(),
+            batch_save_max_pending_bytes: Self::default_batch_save_max_pending_bytes(),
         }
     }
 }
@@ -90,12 +119,58 @@ impl HttpInjectPipelineParams {
         1
     }
 
+    fn default_batch_save_max_messages() -> usize {
+        1
+    }
+
+    fn default_batch_save_max_bytes() -> usize {
+        1024 * 1024
+    }
+
+    fn default_batch_save_max_pending_bytes() -> usize {
+        64 * 1024 * 1024
+    }
+
     fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.max_parallel_per_request >= 1,
             "max_parallel_per_request must be at least 1"
         );
+        anyhow::ensure!(
+            self.batch_save_max_messages >= 1,
+            "batch_save_max_messages must be at least 1"
+        );
+        anyhow::ensure!(
+            self.batch_save_max_bytes >= 1,
+            "batch_save_max_bytes must be at least 1"
+        );
         Ok(())
+    }
+}
+
+/// Unit, in bytes, of the pending budget semaphore's permits
+const BUDGET_UNIT: usize = 1024;
+
+/// How the workers of a request save messages to spool in batches.
+#[derive(Clone)]
+pub struct BatchSave {
+    pub max_messages: usize,
+    pub max_bytes: usize,
+    /// Shared by all requests, bounding the size of the messages that are
+    /// waiting to be saved
+    budget: Arc<Semaphore>,
+}
+
+impl BatchSave {
+    /// Reserves room in the process-wide pending budget for a message of
+    /// `bytes`, without waiting.
+    pub fn try_reserve(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        let units = u32::try_from(bytes.div_ceil(BUDGET_UNIT).max(1)).ok()?;
+        self.budget.clone().try_acquire_many_owned(units).ok()
+    }
+
+    pub fn note_budget_exhausted(&self) {
+        BUDGET_EXHAUSTED.inc();
     }
 }
 
@@ -106,14 +181,33 @@ pub struct PipelineState {
     /// on first use so that, when `max_extra_workers` is not set, it
     /// reflects the final size of the thread pool.
     extra_workers: OnceLock<Arc<Semaphore>>,
+    budget: Arc<Semaphore>,
 }
 
 impl PipelineState {
     fn new(params: HttpInjectPipelineParams) -> Self {
+        let budget_units = params
+            .batch_save_max_pending_bytes
+            .div_ceil(BUDGET_UNIT)
+            .min(Semaphore::MAX_PERMITS);
         Self {
             params,
             extra_workers: OnceLock::new(),
+            budget: Arc::new(Semaphore::new(budget_units)),
         }
+    }
+
+    /// Returns how messages are to be saved in batches, or `None` when
+    /// each message is to be saved individually.
+    pub fn batch_save(&self) -> Option<BatchSave> {
+        if self.params.batch_save_max_messages <= 1 {
+            return None;
+        }
+        Some(BatchSave {
+            max_messages: self.params.batch_save_max_messages,
+            max_bytes: self.params.batch_save_max_bytes,
+            budget: Arc::clone(&self.budget),
+        })
     }
 
     /// Returns the policy for starting additional workers on the runtime
@@ -555,5 +649,37 @@ mod test {
         };
         assert!(params.validate().is_err());
         assert!(HttpInjectPipelineParams::default().validate().is_ok());
+    }
+
+    #[test]
+    fn batch_save_is_off_by_default() {
+        assert!(PipelineState::new(Default::default())
+            .batch_save()
+            .is_none());
+        let params = HttpInjectPipelineParams {
+            batch_save_max_messages: 0,
+            ..Default::default()
+        };
+        assert!(params.validate().is_err());
+    }
+
+    #[test]
+    fn batch_save_budget_is_bounded() {
+        let state = PipelineState::new(HttpInjectPipelineParams {
+            batch_save_max_messages: 8,
+            batch_save_max_pending_bytes: 10 * 1024,
+            ..Default::default()
+        });
+        let batch = state.batch_save().unwrap();
+        let first = batch.try_reserve(6 * 1024).unwrap();
+        // Only 4KiB remain
+        assert!(batch.try_reserve(5 * 1024).is_none());
+        let second = batch.try_reserve(4 * 1024).unwrap();
+        assert!(batch.try_reserve(1).is_none());
+        drop(first);
+        drop(second);
+        assert!(batch.try_reserve(10 * 1024).is_some());
+        // A message larger than the whole budget can never be reserved
+        assert!(batch.try_reserve(11 * 1024).is_none());
     }
 }

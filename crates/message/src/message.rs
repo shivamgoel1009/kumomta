@@ -103,6 +103,23 @@ static SAVE_HIST: Histogram("message_save_latency");
 }
 
 declare_metric! {
+/// The number of messages saved to spool together by
+/// a single batched save.
+///
+/// Batched saves are used by the HTTP injection API when enabled by
+/// [kumo.configure_httpinject_pipeline](../../kumo/configure_httpinject_pipeline.md).
+/// Each message saved by a batch is also recorded in
+/// [message_save_latency](message_save_latency.md), with the elapsed time
+/// of its whole batch.
+///
+/// {{since('dev')}}
+static SAVE_BATCH_SIZE: Histogram(
+        "message_save_batch_size",
+        vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0]
+);
+}
+
+declare_metric! {
 /// How many seconds it takes to load message data from spool.
 ///
 /// High values indicate IO pressure which may be caused
@@ -759,6 +776,18 @@ impl Message {
         // them to handle timeouts internally.
         let (data_res, meta_res) = tokio::join!(data_fut, meta_fut);
 
+        self.complete_save(data_res, meta_res)
+    }
+
+    /// Records the outcome of storing the data and metadata of this
+    /// message, where `Ok(true)` means that the item was stored and
+    /// `Ok(false)` means that it did not need to be, and returns the
+    /// combined result.
+    fn complete_save(
+        &self,
+        data_res: anyhow::Result<bool>,
+        meta_res: anyhow::Result<bool>,
+    ) -> anyhow::Result<()> {
         // Clear the dirty flag for each spool that successfully
         // stored (Ok(true)).  Even when the other spool failed, we
         // must still record the partial success: the caller may
@@ -816,6 +845,133 @@ impl Message {
 
     pub fn id(&self) -> &SpoolId {
         &self.msg_and_id.id
+    }
+
+    /// Saves each of `msgs` as [`Message::save`] would, except that the
+    /// data and the metadata of all of the messages are each written to
+    /// their spool in a single [`Spool::store_batch`] call. Returns one
+    /// result per message, in the same order, with the same meaning as
+    /// the result of `save`.
+    ///
+    /// The items are written with `force_sync` if any of the messages
+    /// requires it.
+    pub async fn save_batch(
+        msgs: &[Message],
+        deadline: Option<Instant>,
+    ) -> Vec<anyhow::Result<()>> {
+        SAVE_BATCH_SIZE.observe(msgs.len() as f64);
+        let start = Instant::now();
+        let results =
+            Self::save_batch_to(msgs, &**get_meta_spool(), &**get_data_spool(), deadline).await;
+        // Each message waited for the whole batch to be saved
+        let elapsed = start.elapsed().as_secs_f64();
+        for _ in msgs {
+            SAVE_HIST.observe(elapsed);
+        }
+        results
+    }
+
+    pub async fn save_batch_to(
+        msgs: &[Message],
+        meta_spool: &(dyn Spool + Send + Sync),
+        data_spool: &(dyn Spool + Send + Sync),
+        deadline: Option<Instant>,
+    ) -> Vec<anyhow::Result<()>> {
+        // A message that fails before it is written is excluded from both
+        // batches, just as save_to returns before writing either.
+        let mut early_errors = Vec::with_capacity(msgs.len());
+        let mut data_items = vec![];
+        let mut data_owners = vec![];
+        let mut meta_items = vec![];
+        let mut meta_owners = vec![];
+        let mut force_sync = false;
+
+        for (index, msg) in msgs.iter().enumerate() {
+            let data = msg.get_data_if_dirty();
+            if data.as_ref().is_some_and(|data| data.is_empty()) {
+                early_errors.push(Some(anyhow::anyhow!("message data must not be empty")));
+                continue;
+            }
+            let meta = match msg
+                .get_meta_if_dirty()
+                .map(|meta| serde_json::to_vec(&meta))
+                .transpose()
+            {
+                Ok(meta) => meta,
+                Err(err) => {
+                    early_errors.push(Some(err.into()));
+                    continue;
+                }
+            };
+            early_errors.push(None);
+
+            force_sync |= msg
+                .msg_and_id
+                .inner
+                .lock()
+                .flags
+                .contains(MessageFlags::FORCE_SYNC);
+            if let Some(data) = data {
+                data_items.push((msg.msg_and_id.id, data));
+                data_owners.push(index);
+            }
+            if let Some(meta) = meta {
+                meta_items.push((msg.msg_and_id.id, Arc::new(meta.into_boxed_slice())));
+                meta_owners.push(index);
+            }
+        }
+
+        async fn store(
+            spool: &(dyn Spool + Send + Sync),
+            items: Vec<(SpoolId, Arc<Box<[u8]>>)>,
+            force_sync: bool,
+            deadline: Option<Instant>,
+        ) -> Vec<anyhow::Result<()>> {
+            if items.is_empty() {
+                vec![]
+            } else {
+                spool.store_batch(items, force_sync, deadline).await
+            }
+        }
+
+        // See the note in save_to regarding deadlines and cancellation
+        let (data_results, meta_results) = tokio::join!(
+            store(data_spool, data_items, force_sync, deadline),
+            store(meta_spool, meta_items, force_sync, deadline)
+        );
+
+        /// Distributes the results of a store_batch call to the messages
+        /// whose items were written, in the form used by complete_save.
+        fn distribute(
+            count: usize,
+            owners: Vec<usize>,
+            results: Vec<anyhow::Result<()>>,
+        ) -> Vec<anyhow::Result<bool>> {
+            let mut outcomes: Vec<anyhow::Result<bool>> = (0..count).map(|_| Ok(false)).collect();
+            let mut results = results.into_iter();
+            for index in owners {
+                outcomes[index] = match results.next() {
+                    Some(Ok(())) => Ok(true),
+                    Some(Err(err)) => Err(err),
+                    None => Err(anyhow::anyhow!("spool returned too few batch results")),
+                };
+            }
+            outcomes
+        }
+
+        let data_outcomes = distribute(msgs.len(), data_owners, data_results);
+        let meta_outcomes = distribute(msgs.len(), meta_owners, meta_results);
+
+        msgs.iter()
+            .zip(early_errors)
+            .zip(data_outcomes.into_iter().zip(meta_outcomes))
+            .map(
+                |((msg, early_error), (data_res, meta_res))| match early_error {
+                    Some(err) => Err(err),
+                    None => msg.complete_save(data_res, meta_res),
+                },
+            )
+            .collect()
     }
 
     /// Save the data+meta if needed, then release both
@@ -2197,6 +2353,145 @@ pub(crate) mod test {
 
     fn data_as_string(msg: &Message) -> String {
         String::from_utf8(msg.get_data_maybe_not_loaded().to_vec()).unwrap()
+    }
+
+    /// An in-memory spool that records each batch it is asked to store,
+    /// and optionally fails every store with a `SpoolUnhealthyError`.
+    #[derive(Default)]
+    struct MemSpool {
+        items: parking_lot::Mutex<std::collections::HashMap<SpoolId, Vec<u8>>>,
+        batches: parking_lot::Mutex<Vec<(usize, bool)>>,
+        unhealthy: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Spool for MemSpool {
+        async fn load(&self, id: SpoolId) -> anyhow::Result<Vec<u8>> {
+            self.items
+                .lock()
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("no such key {id}"))
+        }
+        async fn remove(&self, id: SpoolId) -> anyhow::Result<()> {
+            self.items.lock().remove(&id);
+            Ok(())
+        }
+        async fn store(
+            &self,
+            id: SpoolId,
+            data: Arc<Box<[u8]>>,
+            _force_sync: bool,
+            _deadline: Option<Instant>,
+        ) -> anyhow::Result<()> {
+            if self.unhealthy {
+                return Err(spool::SpoolUnhealthyError.into());
+            }
+            self.items.lock().insert(id, data.to_vec());
+            Ok(())
+        }
+        async fn store_batch(
+            &self,
+            items: Vec<(SpoolId, Arc<Box<[u8]>>)>,
+            force_sync: bool,
+            deadline: Option<Instant>,
+        ) -> Vec<anyhow::Result<()>> {
+            self.batches.lock().push((items.len(), force_sync));
+            let mut results = vec![];
+            for (id, data) in items {
+                results.push(self.store(id, data, force_sync, deadline).await);
+            }
+            results
+        }
+        fn enumerate(
+            &self,
+            _sender: flume::Sender<spool::SpoolEntry>,
+            _start_time: chrono::DateTime<chrono::Utc>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn cleanup(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn shutdown(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn advise_low_memory(&self) -> anyhow::Result<isize> {
+            Ok(0)
+        }
+    }
+
+    #[tokio::test]
+    async fn save_batch_stores_each_spool_in_one_batch() {
+        let meta = MemSpool::default();
+        let data = MemSpool::default();
+        let msgs: Vec<_> = (0..3).map(|i| new_msg_body(format!("body {i}"))).collect();
+
+        let results = Message::save_batch_to(&msgs, &meta, &data, None).await;
+        assert_eq!(results.len(), 3);
+        for (msg, result) in msgs.iter().zip(results) {
+            result.unwrap();
+            assert!(!msg.needs_save());
+        }
+        assert_eq!(*data.batches.lock(), vec![(3, false)]);
+        assert_eq!(*meta.batches.lock(), vec![(3, false)]);
+        for (i, msg) in msgs.iter().enumerate() {
+            assert_eq!(
+                data.load(*msg.id()).await.unwrap(),
+                format!("body {i}").into_bytes()
+            );
+            assert!(meta.load(*msg.id()).await.is_ok());
+        }
+
+        // Nothing is written when nothing is dirty
+        let results = Message::save_batch_to(&msgs, &meta, &data, None).await;
+        assert!(results.iter().all(|r| r.is_ok()));
+        assert_eq!(data.batches.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn save_batch_isolates_messages_that_cannot_be_written() {
+        let meta = MemSpool::default();
+        let data = MemSpool::default();
+        let msgs = vec![new_msg_body("one"), new_msg_body(""), new_msg_body("three")];
+        msgs[2].set_force_sync(true);
+
+        let results = Message::save_batch_to(&msgs, &meta, &data, None).await;
+        assert!(results[0].is_ok());
+        assert_eq!(
+            format!("{:#}", results[1].as_ref().unwrap_err()),
+            "message data must not be empty"
+        );
+        assert!(results[2].is_ok());
+        assert!(msgs[1].needs_save());
+        assert!(data.load(*msgs[1].id()).await.is_err());
+        assert!(meta.load(*msgs[1].id()).await.is_err());
+        // force_sync of any message applies to its whole batch
+        assert_eq!(*data.batches.lock(), vec![(2, true)]);
+    }
+
+    #[tokio::test]
+    async fn save_batch_reports_spool_errors_per_message() {
+        let meta = MemSpool::default();
+        let data = MemSpool {
+            unhealthy: true,
+            ..Default::default()
+        };
+        let msgs: Vec<_> = (0..2).map(|i| new_msg_body(format!("body {i}"))).collect();
+
+        let results = Message::save_batch_to(&msgs, &meta, &data, None).await;
+        for (msg, result) in msgs.iter().zip(results) {
+            let err = result.unwrap_err();
+            assert!(err.root_cause().is::<spool::SpoolUnhealthyError>());
+            assert_eq!(
+                format!("{err:#}"),
+                "data spool store: the spool is not accepting writes"
+            );
+            // The metadata was written, and remains so; only the data
+            // still needs to be saved, just as for Message::save_to.
+            assert!(msg.needs_save());
+            assert!(meta.load(*msg.id()).await.is_ok());
+        }
     }
 
     const X_HDR_CONTENT: &str =

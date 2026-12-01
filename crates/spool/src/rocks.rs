@@ -527,6 +527,15 @@ impl RocksSpool {
     }
 }
 
+declare_metric! {
+/// Total number of multi-item rocksdb spool writes that failed for a reason
+/// other than the spool's state, and whose items were then written
+/// individually so that each item receives its own outcome.
+///
+/// {{since('dev')}}
+static STORE_BATCH_FALLBACK: IntCounter("rocks_spool_store_batch_fallback_total");
+}
+
 #[async_trait]
 impl Spool for RocksSpool {
     async fn load(&self, id: SpoolId) -> anyhow::Result<Vec<u8>> {
@@ -582,6 +591,68 @@ impl Spool for RocksSpool {
             |batch| batch.put(id.as_bytes(), &*data),
         )
         .await
+    }
+
+    /// Writes all of the items in a single atomic rocksdb write, which is
+    /// subject to the same gating, backpressure, deadline and concurrency
+    /// limits as a single `store`.
+    async fn store_batch(
+        &self,
+        items: Vec<(SpoolId, Arc<Box<[u8]>>)>,
+        force_sync: bool,
+        deadline: Option<Instant>,
+    ) -> Vec<anyhow::Result<()>> {
+        if items.len() <= 1 {
+            let mut results = Vec::with_capacity(items.len());
+            for (id, data) in items {
+                results.push(self.store(id, data, force_sync, deadline).await);
+            }
+            return results;
+        }
+
+        let mut opts = WriteOptions::default();
+        opts.set_sync(force_sync);
+        opts.set_no_slowdown(true);
+
+        let result = self
+            .write_with_backpressure(
+                opts,
+                deadline,
+                self.limit_concurrent_stores.clone(),
+                |batch| {
+                    for (id, data) in &items {
+                        batch.put(id.as_bytes(), &**data);
+                    }
+                },
+            )
+            .await;
+
+        match result {
+            Ok(()) => items.iter().map(|_| Ok(())).collect(),
+            // The same condition would fail every item if it were written
+            // separately, and retrying each would only multiply the wait.
+            Err(err) if crate::clone_spool_state_error(&err).is_some() => items
+                .iter()
+                .map(|_| {
+                    Err(crate::clone_spool_state_error(&err).expect("checked by the match guard"))
+                })
+                .collect(),
+            Err(err) => {
+                // Give each item its own outcome, so that the failure is
+                // attributed only to the items that cause it.
+                STORE_BATCH_FALLBACK.inc();
+                tracing::debug!(
+                    "rocksdb at {}: batch of {} items failed, storing individually: {err:#}",
+                    self.db.path().display(),
+                    items.len()
+                );
+                let mut results = Vec::with_capacity(items.len());
+                for (id, data) in items {
+                    results.push(self.store(id, data, force_sync, deadline).await);
+                }
+                results
+            }
+        }
     }
 
     async fn remove(&self, id: SpoolId) -> anyhow::Result<()> {
@@ -752,6 +823,63 @@ mod test {
         );
 
         assert_equal!(select_effective_deadline(None, spool), (spool, false));
+    }
+
+    #[tokio::test]
+    async fn rocks_store_batch() -> anyhow::Result<()> {
+        let location = tempfile::tempdir()?;
+        let spool = RocksSpool::new(location.path(), false, None, Handle::current())?;
+
+        assert!(spool.store_batch(vec![], false, None).await.is_empty());
+
+        let items: Vec<_> = (0..50)
+            .map(|i| {
+                (
+                    SpoolId::new(),
+                    Arc::new(format!("item {i}").into_bytes().into_boxed_slice()),
+                )
+            })
+            .collect();
+        let results = spool.store_batch(items.clone(), false, None).await;
+        assert_eq!(results.len(), items.len());
+        for result in results {
+            result?;
+        }
+        for (i, (id, _)) in items.iter().enumerate() {
+            assert_eq!(
+                String::from_utf8(spool.load(*id).await?)?,
+                format!("item {i}")
+            );
+        }
+        Ok(())
+    }
+
+    /// When the load-shedding gate is latched, every item of a batch fails
+    /// with the typed error that callers recognize.
+    #[tokio::test]
+    async fn rocks_store_batch_when_unhealthy() -> anyhow::Result<()> {
+        let location = tempfile::tempdir()?;
+        let spool = RocksSpool::new(location.path(), false, None, Handle::current())?;
+        spool.health.record_foreground_error(true);
+        assert!(spool.health.is_active());
+
+        let items: Vec<_> = (0..3)
+            .map(|_| {
+                (
+                    SpoolId::new(),
+                    Arc::new(b"data".to_vec().into_boxed_slice()),
+                )
+            })
+            .collect();
+        let results = spool.store_batch(items.clone(), false, None).await;
+        assert_eq!(results.len(), 3);
+        for result in results {
+            assert!(result.unwrap_err().root_cause().is::<SpoolUnhealthyError>());
+        }
+        for (id, _) in items {
+            assert!(spool.load(id).await.is_err());
+        }
+        Ok(())
     }
 
     #[tokio::test]

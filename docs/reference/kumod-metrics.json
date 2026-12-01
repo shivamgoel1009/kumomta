@@ -441,6 +441,15 @@
     "pruning": "NonPruning"
   },
   {
+    "name": "httpinject_batch_save_budget_exhausted_total",
+    "help": "Total number of HTTP injection messages that were saved to spool\nindividually, rather than in a batch, because the process-wide\n`batch_save_max_pending_bytes` budget set by\n[kumo.configure_httpinject_pipeline](../../kumo/configure_httpinject_pipeline.md)\nwas exhausted.",
+    "doc": "{{since('dev')}}",
+    "metric_type": "Counter",
+    "label_names": [],
+    "buckets": [],
+    "pruning": "NonPruning"
+  },
+  {
     "name": "httpinject_extra_workers_denied_total",
     "help": "Total number of times that an HTTP injection request wanted to start an\nadditional worker, but did not, and continued serially instead.",
     "doc": "The `reason` label is one of:\n\n  * `no_idle_thread` - none of the `httpinject` threads were idle.\n  * `pool_exhausted` - the process-wide `max_extra_workers` limit set by\n    [kumo.configure_httpinject_pipeline](../../kumo/configure_httpinject_pipeline.md)\n    was reached.\n\n{{since('dev')}}",
@@ -953,6 +962,26 @@
     "pruning": "NonPruning"
   },
   {
+    "name": "message_save_batch_size",
+    "help": "The number of messages saved to spool together by\na single batched save.",
+    "doc": "Batched saves are used by the HTTP injection API when enabled by\n[kumo.configure_httpinject_pipeline](../../kumo/configure_httpinject_pipeline.md).\nEach message saved by a batch is also recorded in\n[message_save_latency](message_save_latency.md), with the elapsed time\nof its whole batch.\n\n{{since('dev')}}",
+    "metric_type": "Histogram",
+    "label_names": [],
+    "buckets": [
+      1.0,
+      2.0,
+      4.0,
+      8.0,
+      16.0,
+      32.0,
+      64.0,
+      128.0,
+      256.0,
+      512.0
+    ],
+    "pruning": "NonPruning"
+  },
+  {
     "name": "message_save_latency",
     "help": "How many seconds it takes to save a message to spool.",
     "doc": "This metric encompasses the elapsed time to saved\neither or both the `meta` and `data` portions of a\nmessage to spool.\n\nHigh values indicate IO pressure which may be\nalleviated by tuning other constraints and/or\n[RocksDB Parameters](../../kumo/define_spool/rocks_params.md)",
@@ -1240,6 +1269,15 @@
     "label_names": [
       "path"
     ],
+    "buckets": [],
+    "pruning": "NonPruning"
+  },
+  {
+    "name": "rocks_spool_store_batch_fallback_total",
+    "help": "Total number of multi-item rocksdb spool writes that failed for a reason\nother than the spool's state, and whose items were then written\nindividually so that each item receives its own outcome.",
+    "doc": "{{since('dev')}}",
+    "metric_type": "Counter",
+    "label_names": [],
     "buckets": [],
     "pruning": "NonPruning"
   },

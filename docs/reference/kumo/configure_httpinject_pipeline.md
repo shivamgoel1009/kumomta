@@ -58,6 +58,49 @@ The maximum number of additional workers, summed across all in-flight
 requests.  The default is the number of threads in the `httpinject` thread
 pool.
 
+## batch_save_max_messages
+
+The maximum number of messages that a worker saves to spool together.  Must be
+at least `1`.  The default is `1`, which saves each message individually.
+
+When greater than `1`, each worker accumulates the messages that it has
+generated, then saves them to the spool together, using a single write per
+spool for spools that support it (the `RocksDB` spool writes them as one
+atomic write batch; other spool kinds save them one at a time).  Only once a
+message has been saved is it logged as received and inserted into its queue,
+and only once every recipient has been processed does the request respond.
+The durability of each accepted message is therefore unchanged.  Messages
+that are generated with `deferred_spool: true` are never batched.
+
+A worker saves its accumulated messages when it has
+`batch_save_max_messages` of them, when their total size reaches
+`batch_save_max_bytes`, when it runs out of recipients, or when the
+`batch_save_max_pending_bytes` budget has no room for another message.
+
+Each message of a batch receives its own outcome.  If the spool is not
+accepting writes or the write times out, every message of the batch fails in
+the same way that it would have if it had been saved individually.  If the
+batch fails for any other reason, its messages are saved again individually so
+that the failure only affects the messages that cause it.
+
+## batch_save_max_bytes
+
+The maximum total size, in bytes, of the message data that a worker saves
+together.  A message that is larger than this is saved on its own.  The
+default is `1048576` (1 MiB).
+
+Since rocksdb already groups concurrent writes into write groups of up to
+1 MiB, larger values are needed to reduce the number of writes for large
+messages; evaluate them under representative load.
+
+## batch_save_max_pending_bytes
+
+The maximum total size, in bytes, of the message data that all workers may
+hold while waiting to save it together.  When there is no room for a message,
+the worker saves the messages that it has already accumulated, and if there is
+still no room, saves the message individually.  The default is `67108864`
+(64 MiB).
+
 ## Behavior and considerations
 
 * The response is unchanged: `success_count`, `fail_count`,
@@ -91,3 +134,6 @@ The following metrics can be used to observe the pipeline:
 * [httpinject_extra_workers_in_flight](../metrics/kumod/httpinject_extra_workers_in_flight.md)
 * [httpinject_extra_workers_started_total](../metrics/kumod/httpinject_extra_workers_started_total.md)
 * [httpinject_extra_workers_denied_total](../metrics/kumod/httpinject_extra_workers_denied_total.md)
+* [message_save_batch_size](../metrics/kumod/message_save_batch_size.md)
+* [httpinject_batch_save_budget_exhausted_total](../metrics/kumod/httpinject_batch_save_budget_exhausted_total.md)
+* [rocks_spool_store_batch_fallback_total](../metrics/kumod/rocks_spool_store_batch_fallback_total.md)

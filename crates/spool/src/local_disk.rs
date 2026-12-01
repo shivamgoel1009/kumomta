@@ -384,4 +384,30 @@ mod test {
 
         Ok(())
     }
+
+    #[tokio::test]
+    async fn store_batch_default_implementation() -> anyhow::Result<()> {
+        let location = tempfile::tempdir()?;
+        let spool = LocalDiskSpool::new(location.path(), false, Handle::current())?;
+        let items: Vec<_> = (0..5)
+            .map(|i| {
+                (
+                    SpoolId::new(),
+                    Arc::new(format!("item {i}").into_bytes().into_boxed_slice()),
+                )
+            })
+            .collect();
+        let results = spool.store_batch(items.clone(), false, None).await;
+        assert_eq!(results.len(), items.len());
+        for result in results {
+            result?;
+        }
+        for (i, (id, _)) in items.iter().enumerate() {
+            assert_eq!(
+                String::from_utf8(spool.load(*id).await?)?,
+                format!("item {i}")
+            );
+        }
+        Ok(())
+    }
 }
