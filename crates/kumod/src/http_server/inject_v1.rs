@@ -1,4 +1,5 @@
 use crate::delivery_metrics::MetricsWrappedConnection;
+use crate::http_server::inject_pipeline::{self, PipelineJob, Results};
 use crate::logging::disposition::{log_disposition, LogDisposition, RecordType};
 use crate::queue::{DeliveryProto, QueueConfig, QueueManager};
 use crate::ready_queue::{AttemptConnectionDisposition, Dispatcher, QueueDispatcher};
@@ -602,10 +603,10 @@ async fn compile_body_part(
     }
 }
 
-struct Compiled<'a> {
+struct Compiled {
     engine: TemplateEngine,
     body: CompiledBody,
-    attached: Vec<MimePart<'a>>,
+    attached: Vec<MimePart<'static>>,
     /// Validated addr-specs for the headers whose display name is templated
     /// and encoded per recipient (content.from, content.reply_to), keyed by
     /// the header name the name template is stored under.
@@ -614,7 +615,7 @@ struct Compiled<'a> {
     headers: Vec<CompiledHeader>,
 }
 
-impl<'a> Compiled<'a> {
+impl Compiled {
     pub fn expand_for_recip(
         &self,
         recip: &Recipient,
@@ -748,7 +749,7 @@ impl InjectV1Request {
         }
     }
 
-    async fn compile(&'_ self) -> anyhow::Result<Compiled<'_>> {
+    async fn compile(&self) -> anyhow::Result<Compiled> {
         let engine = TemplateEngine::with_dialect(self.template_dialect.into());
 
         let body = match &self.content {
@@ -845,7 +846,7 @@ impl InjectV1Request {
         })
     }
 
-    fn attachment_data(&'_ self) -> anyhow::Result<Vec<MimePart<'_>>> {
+    fn attachment_data(&self) -> anyhow::Result<Vec<MimePart<'static>>> {
         match &self.content {
             Content::Rfc822(_) => Ok(vec![]),
             Content::Builder { attachments, .. } => {
@@ -878,12 +879,12 @@ impl InjectV1Request {
     }
 }
 
-async fn make_message<'a>(
+async fn make_message(
     sender: &EnvelopeAddress,
     peer_address: IpAddr,
     recip: &Recipient,
-    request: &'a InjectV1Request,
-    compiled: &Compiled<'a>,
+    request: &InjectV1Request,
+    compiled: &Compiled,
     auth: &AuthInfo,
     via_address: &Option<IpAddr>,
     hostname: &Option<String>,
@@ -951,13 +952,13 @@ async fn make_message<'a>(
     Ok(message)
 }
 
-async fn process_recipient<'a>(
+async fn process_recipient(
     config: &mut LuaConfig,
     sender: &EnvelopeAddress,
     peer_address: IpAddr,
     recip: &Recipient,
-    request: &'a InjectV1Request,
-    compiled: &Compiled<'a>,
+    request: &InjectV1Request,
+    compiled: &Compiled,
     auth: &AuthInfo,
     via_address: &Option<IpAddr>,
     hostname: &Option<String>,
@@ -1137,21 +1138,22 @@ async fn inject_v1_impl(
     let mut fail_count = 0;
     let mut errors = vec![];
     let mut failed_recipients = vec![];
-    let mut config = load_config().await?;
-    for recip in &request.recipients {
-        match process_recipient(
-            &mut config,
-            &sender,
-            peer_address,
-            recip,
-            &request,
-            &compiled,
-            &auth,
-            &via_address,
-            &hostname,
-        )
-        .await
-        {
+
+    let count = request.recipients.len();
+    let ctx = Arc::new(RequestContext {
+        request,
+        compiled,
+        sender,
+        peer_address,
+        auth,
+        via_address,
+        hostname,
+    });
+    let admission = inject_pipeline::current().admission(|| &*HTTPINJECT);
+    let results = inject_pipeline::run(Arc::clone(&ctx), count, admission).await?;
+
+    for (recip, result) in ctx.request.recipients.iter().zip(results) {
+        match result.unwrap_or_else(|| Err(anyhow::anyhow!("recipient was not processed"))) {
             Ok(()) => {
                 success_count += 1;
             }
@@ -1162,7 +1164,6 @@ async fn inject_v1_impl(
             }
         }
     }
-    config.put();
 
     Ok(Json(InjectV1Response {
         success_count,
@@ -1170,6 +1171,50 @@ async fn inject_v1_impl(
         failed_recipients,
         errors,
     }))
+}
+
+/// The state of an injection request that is shared by every worker
+/// processing its recipients.
+struct RequestContext {
+    request: InjectV1Request,
+    compiled: Compiled,
+    sender: EnvelopeAddress,
+    peer_address: IpAddr,
+    auth: AuthInfo,
+    via_address: Option<IpAddr>,
+    hostname: Option<String>,
+}
+
+#[async_trait]
+impl PipelineJob for RequestContext {
+    /// Each worker has its own Lua context, as a context can be used by
+    /// only one task at a time.
+    type Worker = LuaConfig;
+    type Output = anyhow::Result<()>;
+
+    async fn new_worker(&self) -> anyhow::Result<LuaConfig> {
+        load_config().await
+    }
+
+    async fn process(&self, config: &mut LuaConfig, index: usize, results: &Results<Self::Output>) {
+        let result = process_recipient(
+            config,
+            &self.sender,
+            self.peer_address,
+            &self.request.recipients[index],
+            &self.request,
+            &self.compiled,
+            &self.auth,
+            &self.via_address,
+            &self.hostname,
+        )
+        .await;
+        results.set(index, result);
+    }
+
+    async fn finish(&self, config: LuaConfig, _results: &Results<Self::Output>) {
+        config.put();
+    }
 }
 
 async fn build_from_v1_injection_request(

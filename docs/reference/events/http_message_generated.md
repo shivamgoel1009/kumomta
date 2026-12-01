@@ -26,6 +26,11 @@ decisions:
 You may use [kumo.reject](../kumo/reject.md) to raise an error to prevent this
 message from being queued for delivery.
 
+When [kumo.configure_httpinject_pipeline](../kumo/configure_httpinject_pipeline.md)
+enables parallel processing {{since('dev', inline=True)}}, this event may be
+running concurrently, in separate lua contexts, for several recipients of the
+same injection request.
+
 ```lua
 kumo.on('http_message_generated', function(msg, auth_info)
   local signer = kumo.dkim.rsa_sha256_signer {

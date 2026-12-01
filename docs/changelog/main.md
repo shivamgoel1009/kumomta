@@ -73,6 +73,14 @@
 
 ## Other Changes and Enhancements
 
+ * New [kumo.configure_httpinject_pipeline](../reference/kumo/configure_httpinject_pipeline.md)
+   allows the recipients of a single HTTP injection request to be processed by
+   several workers concurrently. It is disabled by default. Additional workers
+   are only started when an `httpinject` thread is idle and a permit is
+   immediately available from a bounded process-wide pool; otherwise the
+   request is processed serially, as before. Responses still report each
+   recipient's outcome in input order.
+
  * [kumo.make_egress_pool](../reference/kumo/make_egress_pool/index.md) accepts
    a new
    [selection_strategy](../reference/kumo/make_egress_pool/selection_strategy.md)
