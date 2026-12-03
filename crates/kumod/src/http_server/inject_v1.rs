@@ -7,7 +7,10 @@ use crate::spool::SpoolManager;
 use anyhow::Context;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use axum::extract::{Json, State};
+use axum::body::Bytes;
+use axum::extract::{FromRequest, Json, Request, State};
+use axum::http::header::CONTENT_TYPE;
+use axum::response::{IntoResponse, Response as AxumResponse};
 use axum_client_ip::ClientIp;
 use config::{any_err, get_or_create_sub_module, load_config, LuaConfig, SerdeWrappedValue};
 use kumo_api_types::InjectV1Response;
@@ -415,6 +418,58 @@ pub struct InjectV1Request {
     #[serde(default)]
     #[schema(default = "Jinja")]
     pub template_dialect: TemplateDialectWithSchema,
+}
+
+fn is_cbor_content_type(req: &Request) -> bool {
+    req.headers().get(CONTENT_TYPE).is_some_and(|value| {
+        let media_type = value
+            .as_bytes()
+            .split(|&b| b == b';')
+            .next()
+            .unwrap_or_default()
+            .trim_ascii();
+        media_type.eq_ignore_ascii_case(b"application/cbor")
+    })
+}
+
+pub(super) async fn extract_json_or_cbor<T, S>(req: Request, state: &S) -> Result<T, AxumResponse>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    if !is_cbor_content_type(&req) {
+        return Json::<T>::from_request(req, state)
+            .await
+            .map(|Json(request)| request)
+            .map_err(IntoResponse::into_response);
+    }
+
+    // The Bytes extractor honors the listener's limit on the decoded body.
+    let body = Bytes::from_request(req, state)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let mut bytes = body.as_ref();
+    match ciborium::de::from_reader_with_recursion_limit(&mut bytes, 128) {
+        Ok(request) if bytes.is_empty() => Ok(request),
+        Ok(_) => Err((
+            StatusCode::BAD_REQUEST,
+            "Invalid CBOR injection request: trailing data",
+        )
+            .into_response()),
+        Err(err) => Err((
+            StatusCode::BAD_REQUEST,
+            format!("Invalid CBOR injection request: {err}"),
+        )
+            .into_response()),
+    }
+}
+
+impl<S: Send + Sync> FromRequest<S> for InjectV1Request {
+    type Rejection = AxumResponse;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        extract_json_or_cbor(req, state).await
+    }
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, ToSchema)]
@@ -1296,8 +1351,13 @@ pub fn activity_for_peer(
 /// Both message assembly and templating are supported, and multiple recipients
 /// and template substitutions can be passed in a single request.
 ///
-/// The body of the post request must be a JSON object; here's a very basic
-/// example:
+/// Send a JSON object with `Content-Type: application/json`, or encode the
+/// same object as one CBOR map with `Content-Type: application/cbor`
+/// {{since('dev', inline=True)}}. Use CBOR text strings for message bodies,
+/// not byte strings. Both formats return JSON and share the HTTP listener's
+/// request body limit after decompression.
+///
+/// Here's a basic JSON example:
 ///
 /// ```json
 /// {
@@ -1375,9 +1435,13 @@ pub fn activity_for_peer(
     post,
     tag="inject",
     path="/api/inject/v1",
-    request_body=InjectV1Request,
+    request_body(content(
+        (InjectV1Request = "application/json"),
+        (InjectV1Request = "application/cbor")
+    )),
     responses(
         (status = 200, description = "Message(s) injected successfully", body=InjectV1Response),
+        (status = 400, description = "The CBOR body is malformed, does not match the request schema, or contains trailing data"),
         (status = 422, description = "One or more fields in the content section have syntax errors"),
     ),
 )]
@@ -1385,8 +1449,7 @@ pub async fn inject_v1(
     auth: AuthInfo,
     ClientIp(peer_address): ClientIp,
     State(app_state): State<AppState>,
-    // Note: Json<> must be last in the param list
-    Json(request): Json<InjectV1Request>,
+    request: InjectV1Request,
 ) -> Result<Json<InjectV1Response>, AppError> {
     let activity = activity_for_peer("inject_v1", peer_address)?;
 
@@ -2884,5 +2947,71 @@ Some(
         k9::assert_equal!(cc_mb.name.as_deref(), Some("Static CC"));
         k9::assert_equal!(cc_mb.address.local_part, "static.cc".to_string());
         k9::assert_equal!(cc_mb.address.domain, "example.com".to_string());
+    }
+
+    #[tokio::test]
+    async fn extract_json_or_cbor_handles_content_types_and_errors() {
+        let payload = serde_json::json!({
+            "envelope_sender": "sender@example.com",
+            "recipients": [{"email": "recipient@example.com"}],
+            "content": "Subject: test\r\n\r\nhello"
+        });
+        let json_bytes = serde_json::to_vec(&payload).unwrap();
+        let mut cbor_bytes = vec![];
+        ciborium::into_writer(&payload, &mut cbor_bytes).unwrap();
+
+        // Indefinite-length map/array CBOR (as emitted by streaming encoders such as Jackson CBOR).
+        let mut indef_cbor = Vec::new();
+        indef_cbor.push(0xbf); // start indefinite-length map
+        for (k, v) in [
+            ("envelope_sender", "sender@example.com"),
+            ("content", "Subject: test\r\n\r\nhello"),
+        ] {
+            ciborium::into_writer(k, &mut indef_cbor).unwrap();
+            ciborium::into_writer(v, &mut indef_cbor).unwrap();
+        }
+        ciborium::into_writer("recipients", &mut indef_cbor).unwrap();
+        indef_cbor.push(0x9f); // start indefinite-length array
+        indef_cbor.push(0xbf); // start indefinite-length recipient map
+        ciborium::into_writer("email", &mut indef_cbor).unwrap();
+        ciborium::into_writer("recipient@example.com", &mut indef_cbor).unwrap();
+        indef_cbor.push(0xff); // break recipient map
+        indef_cbor.push(0xff); // break array
+        indef_cbor.push(0xff); // break root map
+
+        for (ct, body) in [
+            ("application/json", json_bytes.clone()),
+            ("application/cbor", cbor_bytes.clone()),
+            ("Application/CBOR; charset=utf-8", cbor_bytes.clone()),
+            ("application/cbor", indef_cbor),
+        ] {
+            let req = Request::builder()
+                .header(CONTENT_TYPE, ct)
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let parsed: InjectV1Request = extract_json_or_cbor(req, &()).await.unwrap();
+            k9::assert_equal!(parsed.envelope_sender, "sender@example.com");
+            k9::assert_equal!(parsed.recipients.len(), 1);
+        }
+
+        let mut trailing = cbor_bytes.clone();
+        trailing.push(0xf6);
+        let req = Request::builder()
+            .header(CONTENT_TYPE, "application/cbor")
+            .body(axum::body::Body::from(trailing))
+            .unwrap();
+        let resp = extract_json_or_cbor::<InjectV1Request, _>(req, &())
+            .await
+            .unwrap_err();
+        k9::assert_equal!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let req = Request::builder()
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .body(axum::body::Body::from(cbor_bytes))
+            .unwrap();
+        let resp = extract_json_or_cbor::<InjectV1Request, _>(req, &())
+            .await
+            .unwrap_err();
+        k9::assert_equal!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 }
