@@ -1,7 +1,8 @@
 //! Batched HTTP injection, preserving the semantics of /api/inject/v1.
 
-use super::inject_v1::{inject_v1, InjectV1Request};
-use axum::extract::{Json, State};
+use super::inject_v1::{extract_json_or_cbor, inject_v1, InjectV1Request};
+use axum::extract::{FromRequest, Json, Request, State};
+use axum::response::Response as AxumResponse;
 use axum_client_ip::ClientIp;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use kumo_api_types::InjectV1Response;
@@ -30,6 +31,14 @@ pub fn set_httpinject_batch_concurrency(concurrency: usize) -> anyhow::Result<()
 #[serde(deny_unknown_fields)]
 pub struct InjectBatchV1Request {
     pub requests: Vec<InjectV1Request>,
+}
+
+impl<S: Send + Sync> FromRequest<S> for InjectBatchV1Request {
+    type Rejection = AxumResponse;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        extract_json_or_cbor(req, state).await
+    }
 }
 
 /// The outcome of a single entry, identified by its input array index.
@@ -120,7 +129,10 @@ fn validate_addresses(batch: &InjectBatchV1Request) -> Result<(), AppError> {
     post,
     tag = "inject",
     path = "/api/inject/batch/v1",
-    request_body = InjectBatchV1Request,
+    request_body(content(
+        (InjectBatchV1Request = "application/json"),
+        (InjectBatchV1Request = "application/cbor")
+    )),
     responses(
         (
             status = 200,
@@ -136,8 +148,8 @@ pub async fn inject_batch_v1(
     auth: AuthInfo,
     ClientIp(peer_address): ClientIp,
     State(app_state): State<AppState>,
-    // Json must be the last extractor.
-    Json(batch): Json<InjectBatchV1Request>,
+    // Body extractor must be last.
+    batch: InjectBatchV1Request,
 ) -> Result<Json<InjectBatchV1Response>, AppError> {
     let recipient_count = batch.requests.iter().fold(0usize, |sum, request| {
         sum.saturating_add(request.recipients.len())
@@ -151,7 +163,7 @@ pub async fn inject_batch_v1(
             auth.clone(),
             ClientIp(peer_address),
             State(app_state.clone()),
-            Json(request),
+            request,
         )
     })
     .await;
@@ -450,5 +462,64 @@ mod tests {
         assert_eq!(json["results"][0]["index"], 1);
         assert_eq!(json["results"][0]["status"], 422);
         assert!(json["results"][0].get("response").is_none());
+    }
+
+    #[tokio::test]
+    async fn extracts_json_and_cbor_batch_requests() {
+        let payload = json!({
+            "requests": [
+                {
+                    "envelope_sender": "sender@example.com",
+                    "content": {"subject": "A", "html_body": "<p>Hello</p>"},
+                    "recipients": [{"email": "a@example.com"}],
+                    "deferred_generation": false,
+                    "deferred_spool": false,
+                    "template_dialect": "Static"
+                },
+                {
+                    "envelope_sender": "sender@example.com",
+                    "content": "Subject: B\r\n\r\nB",
+                    "recipients": [{"email": "b@example.com"}]
+                }
+            ]
+        });
+        let json_bytes = serde_json::to_vec(&payload).unwrap();
+        let mut cbor_bytes = vec![];
+        ciborium::into_writer(&payload, &mut cbor_bytes).unwrap();
+
+        for (ct, body) in [
+            ("application/json", json_bytes),
+            ("application/cbor", cbor_bytes.clone()),
+            ("application/cbor; charset=utf-8", cbor_bytes.clone()),
+        ] {
+            let req = Request::builder()
+                .header(axum::http::header::CONTENT_TYPE, ct)
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let batch = InjectBatchV1Request::from_request(req, &()).await.unwrap();
+            assert_eq!(batch.requests.len(), 2);
+        }
+
+        let mut trailing = cbor_bytes.clone();
+        trailing.push(0xf6);
+        let req = Request::builder()
+            .header(axum::http::header::CONTENT_TYPE, "application/cbor")
+            .body(axum::body::Body::from(trailing))
+            .unwrap();
+        let resp = InjectBatchV1Request::from_request(req, &())
+            .await
+            .err()
+            .expect("expected 400 for trailing CBOR data");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let req = Request::builder()
+            .header(axum::http::header::CONTENT_TYPE, "application/octet-stream")
+            .body(axum::body::Body::from(cbor_bytes))
+            .unwrap();
+        let resp = InjectBatchV1Request::from_request(req, &())
+            .await
+            .err()
+            .expect("expected 415 for unsupported media type");
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 }
